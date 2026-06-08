@@ -6,7 +6,7 @@ import time
 import traceback
 import uuid
 from dataclasses import dataclass, field
-from typing import Any, Optional, Protocol
+from typing import Any, Callable, Optional, Protocol
 
 
 @dataclass
@@ -124,6 +124,21 @@ class BaseModelExecutionAdapter:
         raise NotImplementedError
 
 
+@dataclass
+class _WorkerCall:
+    """An out-of-band callable to execute on the broker's worker thread.
+
+    Used so MLX models are *created* on the same thread that later runs
+    ``generate()`` — MLX streams are thread-local, so loading a model on an
+    arbitrary asyncio worker thread and then running inference on the broker
+    thread raises ``RuntimeError: There is no Stream(gpu, N) in current thread``.
+    """
+
+    fn: Callable[[], Any]
+    done: threading.Event
+    box: dict
+
+
 class InferenceBroker:
     def __init__(
         self,
@@ -151,6 +166,20 @@ class InferenceBroker:
             shutdown = getattr(adapter, "shutdown", None)
             if callable(shutdown):
                 shutdown()
+
+    def run_on_worker(self, fn: Callable[[], Any]) -> Any:
+        """Execute ``fn()`` on the broker's single worker thread and return its
+        result (re-raising any exception). Use this to load MLX models so they
+        are created on the same thread that runs inference (MLX streams are
+        thread-local). A no-op hop if already on the worker thread."""
+        if threading.current_thread() is self._thread:
+            return fn()
+        call = _WorkerCall(fn=fn, done=threading.Event(), box={})
+        self._requests.put(call)
+        call.done.wait()
+        if "error" in call.box:
+            raise call.box["error"]
+        return call.box["result"]
 
     def submit(
         self,
@@ -258,7 +287,8 @@ class InferenceBroker:
         if item is None:
             self._stop.set()
             return
-        pending.append(item)
+        if not self._handle_control(item):
+            pending.append(item)
 
         while True:
             try:
@@ -268,7 +298,22 @@ class InferenceBroker:
             if item is None:
                 self._stop.set()
                 return
-            pending.append(item)
+            if not self._handle_control(item):
+                pending.append(item)
+
+    def _handle_control(self, item: Any) -> bool:
+        """Run an out-of-band ``_WorkerCall`` inline on this (worker) thread.
+        Returns True if ``item`` was a control task (already executed, not an
+        inference request to enqueue)."""
+        if isinstance(item, _WorkerCall):
+            try:
+                item.box["result"] = item.fn()
+            except BaseException as exc:  # surfaced to run_on_worker caller
+                item.box["error"] = exc
+            finally:
+                item.done.set()
+            return True
+        return False
 
     def _select_batch_candidates(
         self,

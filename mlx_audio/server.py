@@ -248,9 +248,17 @@ async def _preflight_model_load(model_name: str) -> None:
     surfaces as 200 OK with an empty body. Pre-flighting the load here lets the
     framework's exception handlers turn the failure into a real HTTP error
     response. Warm models are a no-op (``ModelProvider.load_model`` is cached).
+
+    The load runs on the inference broker's worker thread (not an arbitrary
+    asyncio thread) so the model is created on the same thread that later runs
+    ``generate()`` — MLX streams are thread-local, and a cross-thread model
+    otherwise raises "There is no Stream(gpu, N) in current thread" at inference.
     """
+    broker = get_inference_broker()
     try:
-        await asyncio.to_thread(_load_model_for_inference, model_name)
+        await asyncio.to_thread(
+            broker.run_on_worker, lambda: _load_model_for_inference(model_name)
+        )
     except HTTPException:
         raise
     except RepositoryNotFoundError as exc:
